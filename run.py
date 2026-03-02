@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""
+local-model-arena — Give a local LLM a spec and let it build, test, and ship.
+
+Point any Ollama model at a markdown challenge spec. The model writes code,
+tests it, sees the output, fixes bugs, and declares done — like a developer,
+not a one-shot generator.
+
+Usage:
+    python run.py --model qwen2.5-coder:7b --challenge challenge.md
+    python run.py --model codestral:22b --challenge examples/word-freq.md --max-turns 15
+    python run.py --model deepseek-coder-v2:16b --challenge spec.md --output ./my-app
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+
+OLLAMA_API = os.environ.get("OLLAMA_API", "http://localhost:11434")
+
+
+# ---------------------------------------------------------------------------
+# Ollama chat (streaming)
+# ---------------------------------------------------------------------------
+
+def ollama_chat(model: str, messages: list[dict], log_dir: Path, turn: int) -> dict:
+    """Send a chat request, stream response, return text + stats."""
+    import requests
+
+    stats = {"start": time.time(), "tokens": 0, "first_token": None}
+
+    resp = requests.post(
+        f"{OLLAMA_API}/api/chat",
+        json={
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "options": {"num_ctx": 32768, "temperature": 0.3, "num_predict": 16384},
+        },
+        stream=True,
+        timeout=600,
+    )
+    resp.raise_for_status()
+
+    text = ""
+    log_path = log_dir / f"turn_{turn}_tokens.jsonl"
+    with open(log_path, "w") as f:
+        for line in resp.iter_lines():
+            if not line:
+                continue
+            chunk = json.loads(line)
+            token = chunk.get("message", {}).get("content", "")
+            if not token:
+                if chunk.get("done"):
+                    stats["ollama"] = {
+                        k: v for k, v in chunk.items()
+                        if k not in ("message", "done", "model", "done_reason")
+                    }
+                continue
+
+            now = time.time()
+            stats["tokens"] += 1
+            if stats["first_token"] is None:
+                stats["first_token"] = now
+                stats["ttft"] = round(now - stats["start"], 3)
+
+            f.write(json.dumps({"ts": now, "t": token}) + "\n")
+            text += token
+
+            if stats["tokens"] % 500 == 0:
+                elapsed = now - stats["start"]
+                tps = stats["tokens"] / elapsed if elapsed else 0
+                print(f"    ... {stats['tokens']} tokens ({tps:.1f} tok/s)")
+
+    end = time.time()
+    stats["end"] = end
+    stats["time_s"] = round(end - stats["start"], 2)
+    if stats["time_s"] > 0:
+        stats["tok_s"] = round(stats["tokens"] / stats["time_s"], 2)
+
+    return {"text": text, "stats": stats}
+
+
+# ---------------------------------------------------------------------------
+# File extraction — the core trick
+# ---------------------------------------------------------------------------
+
+def extract_files(response: str, output_dir: Path) -> list[dict]:
+    """
+    Parse markdown code blocks out of model output and write them as files.
+
+    The model writes responses like:
+        ### app.py
+        ```python
+        import flask
+        ...
+        ```
+
+    This function finds those patterns, figures out the filename from headers
+    or content heuristics, and writes the files to output_dir.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Find filename references: "### app.py", "File: app.py", "`app.py`"
+    file_re = re.compile(
+        r"(?:#{1,4}\s+|[Ff]ile:\s*|`)`?(\S+\.(?:py|html|js|css|md|json|toml|yaml|yml|sql|txt|sh|cfg|ini|env))`?\s*$",
+        re.MULTILINE,
+    )
+    fn_positions = [(m.start(), m.group(1)) for m in file_re.finditer(response)]
+
+    # Find all code blocks
+    code_blocks = []
+    for m in re.finditer(r"```\w*\s*\n(.*?)```", response, re.DOTALL):
+        code_blocks.append((m.start(), m.group(1)))
+
+    # Match each code block to the nearest preceding filename
+    extracted = {}
+    for block_pos, code in code_blocks:
+        best_name = None
+        best_dist = float("inf")
+        for fn_pos, fn_name in fn_positions:
+            if fn_pos < block_pos:
+                dist = block_pos - fn_pos
+                if dist < best_dist and dist < 500:
+                    best_dist = dist
+                    best_name = fn_name
+
+        # Fallback: guess from content
+        if not best_name:
+            if code.strip().startswith("<!DOCTYPE") or code.strip().startswith("<html"):
+                best_name = "index.html"
+            elif "from fastapi" in code or "import uvicorn" in code:
+                best_name = "app.py"
+            elif code.strip().startswith("#!/") and "python" in code.split("\n")[0]:
+                best_name = "main.py"
+            elif "import " in code or "def " in code or "class " in code:
+                best_name = "main.py"
+            else:
+                best_name = f"file_{len(extracted) + 1}.txt"
+
+        # Deduplicate names
+        name = best_name
+        counter = 2
+        while name in extracted:
+            stem, ext = os.path.splitext(best_name)
+            name = f"{stem}_{counter}{ext}"
+            counter += 1
+
+        extracted[name] = code
+
+    # Write files
+    files = []
+    for name, code in extracted.items():
+        clean = code.rstrip() + "\n"
+        filepath = output_dir / name
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        filepath.write_text(clean, encoding="utf-8")
+        files.append({"name": name, "path": str(filepath), "lines": len(clean.splitlines())})
+        print(f"    -> {name} ({len(clean.splitlines())} lines)")
+
+    return files
+
+
+# ---------------------------------------------------------------------------
+# Command execution — dumb executor
+# ---------------------------------------------------------------------------
+
+def run_command(cmd: str, cwd: Path, timeout: int = 30) -> dict:
+    """Run a shell command and return raw results. No interpretation."""
+    # Normalize python -> python3 (many systems lack bare 'python')
+    cmd = re.sub(r"\bpython\b(?!3)", "python3", cmd)
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=str(cwd),
+            capture_output=True, timeout=timeout, env=env,
+        )
+        return {
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout.decode(errors="replace")[-4000:],
+            "stderr": proc.stderr.decode(errors="replace")[-4000:],
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": f"Command timed out after {timeout}s",
+        }
+
+
+def find_run_command(response: str) -> str | None:
+    """Look for a RUN: directive or a single-line bash block."""
+    m = re.search(r"^RUN:\s*(.+)$", response, re.MULTILINE)
+    if m:
+        return m.group(1).strip()
+
+    # Single-command bash blocks
+    for block in re.findall(r"```(?:bash|shell|sh)\s*\n(.+?)\n```", response, re.DOTALL):
+        lines = [l.strip() for l in block.strip().split("\n")
+                 if l.strip() and not l.strip().startswith("#")]
+        if len(lines) == 1:
+            return lines[0]
+
+    return None
+
+
+def is_done(response: str) -> bool:
+    """Check if the model declared DONE."""
+    return bool(re.search(r"^DONE\b", response, re.MULTILINE))
+
+
+# ---------------------------------------------------------------------------
+# System prompt
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """\
+You are a software developer in a coding challenge. You will receive a \
+specification and must implement it.
+
+WORKFLOW:
+1. Write the code. Output complete files with headers like ### filename.py \
+followed by code blocks.
+2. After your code, include a line:
+   RUN: <command>
+   For example: RUN: python main.py --help
+   Or: RUN: echo 'hello world' | python main.py
+3. I will run your command and show you stdout, stderr, and exit code.
+4. Review the output. If something is wrong, fix the code and give me a \
+new RUN: command. Output the COMPLETE file again — no partial snippets.
+5. When everything works, write DONE on its own line.
+
+You may run multiple test commands across turns. You decide what to test \
+and when you're satisfied. Do not assume anything works — test it.
+
+IMPORTANT: Always output COMPLETE files. Never abbreviate with '...' or \
+'# rest of code'. Every file must be copy-paste ready.\
+"""
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def run(model: str, challenge_path: str, max_turns: int = 10,
+        output_dir: str | None = None, runs_dir: str | None = None) -> dict:
+    """Run the agent loop: generate -> extract -> run -> feedback -> repeat."""
+
+    challenge = Path(challenge_path)
+    if not challenge.exists():
+        print(f"Error: challenge file not found: {challenge}")
+        sys.exit(1)
+
+    spec = challenge.read_text(encoding="utf-8")
+
+    # Set up directories
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    clean_model = model.replace("/", "_").replace(":", "_")
+    run_name = f"{clean_model}_{challenge.stem}_{ts}"
+
+    base_dir = Path(runs_dir) if runs_dir else Path.cwd() / "runs"
+    run_dir = base_dir / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    app_dir = Path(output_dir) if output_dir else run_dir / "output"
+
+    print(f"\n{'=' * 60}")
+    print(f"  Model:     {model}")
+    print(f"  Challenge: {challenge.name}")
+    print(f"  Max turns: {max_turns}")
+    print(f"  Output:    {app_dir}")
+    print(f"  Run log:   {run_dir}")
+    print(f"{'=' * 60}\n")
+
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": f"Here is the specification:\n\n{spec}\n\nBuild it. Output the complete file(s) and a RUN: command to test."},
+    ]
+
+    run_start = time.time()
+    turns = []
+    done = False
+
+    for turn_num in range(1, max_turns + 1):
+        print(f"\n--- Turn {turn_num}/{max_turns} ---")
+
+        # Generate
+        result = ollama_chat(model, messages, run_dir, turn_num)
+        tok = result["stats"]["tokens"]
+        t = result["stats"]["time_s"]
+        tps = result["stats"].get("tok_s", 0)
+        print(f"  {tok} tokens in {t}s ({tps} tok/s)")
+
+        # Save response
+        (run_dir / f"turn_{turn_num}_response.md").write_text(result["text"], encoding="utf-8")
+        messages.append({"role": "assistant", "content": result["text"]})
+
+        # Extract files (wipe on turn 1 only)
+        if turn_num == 1 and app_dir.exists():
+            shutil.rmtree(app_dir)
+        files = extract_files(result["text"], app_dir)
+
+        turn_data = {
+            "turn": turn_num, "tokens": tok, "time_s": t, "tok_s": tps,
+            "files": len(files), "commands": [], "done": False,
+        }
+
+        if not files:
+            print("  No files extracted")
+            messages.append({"role": "user", "content": (
+                "I didn't find any code files in your response. Output complete files "
+                "with headers like ### filename.py followed by code blocks, then a "
+                "RUN: command to test."
+            )})
+            turns.append(turn_data)
+            continue
+
+        # Check for DONE
+        if is_done(result["text"]):
+            print(f"  Model declared DONE")
+            turn_data["done"] = True
+            done = True
+            turns.append(turn_data)
+            break
+
+        # Find and run command
+        cmd = find_run_command(result["text"])
+        if not cmd:
+            messages.append({"role": "user", "content": (
+                "Files extracted. Now tell me how to test — include a RUN: command.\n"
+                "For example: RUN: python main.py --help"
+            )})
+            turns.append(turn_data)
+            continue
+
+        print(f"  Running: {cmd}")
+        result_cmd = run_command(cmd, app_dir)
+        turn_data["commands"].append({
+            "cmd": cmd, "exit_code": result_cmd["exit_code"],
+        })
+
+        # Build raw feedback
+        parts = [f"Command: {cmd}", f"Exit code: {result_cmd['exit_code']}"]
+        if result_cmd["stdout"]:
+            parts.append(f"STDOUT:\n```\n{result_cmd['stdout']}\n```")
+        else:
+            parts.append("STDOUT: (empty)")
+        if result_cmd["stderr"]:
+            parts.append(f"STDERR:\n```\n{result_cmd['stderr']}\n```")
+        else:
+            parts.append("STDERR: (empty)")
+
+        feedback = "\n\n".join(parts)
+        feedback += (
+            "\n\nReview the output. If everything looks correct, write DONE. "
+            "If something needs fixing, output the corrected complete file(s) "
+            "and a new RUN: command."
+        )
+
+        print(f"  Exit code: {result_cmd['exit_code']}")
+        if result_cmd["stdout"]:
+            print(f"  stdout: {result_cmd['stdout'][:200].replace(chr(10), ' ')}")
+        if result_cmd["stderr"]:
+            print(f"  stderr: {result_cmd['stderr'][:200].replace(chr(10), ' ')}")
+
+        messages.append({"role": "user", "content": feedback})
+        turns.append(turn_data)
+
+    # Summary
+    elapsed = round(time.time() - run_start, 2)
+    total_tok = sum(t["tokens"] for t in turns)
+
+    summary = {
+        "model": model,
+        "challenge": challenge.name,
+        "run_name": run_name,
+        "max_turns": max_turns,
+        "turns_used": len(turns),
+        "done": done,
+        "total_tokens": total_tok,
+        "total_time_s": elapsed,
+        "avg_tok_s": round(total_tok / elapsed, 2) if elapsed else 0,
+        "turns": turns,
+    }
+
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    (run_dir / "conversation.json").write_text(json.dumps(messages, indent=2))
+
+    print(f"\n{'=' * 60}")
+    print(f"  RESULTS")
+    print(f"{'=' * 60}")
+    print(f"  Model:      {model}")
+    print(f"  Challenge:  {challenge.name}")
+    print(f"  Done:       {'YES' if done else 'NO'}")
+    print(f"  Turns:      {len(turns)}/{max_turns}")
+    print(f"  Tokens:     {total_tok}")
+    print(f"  Time:       {elapsed}s")
+    for t in turns:
+        d = " [DONE]" if t.get("done") else ""
+        print(f"    Turn {t['turn']}: {t['tokens']} tok, {t['time_s']}s, "
+              f"{t['files']} files, {len(t['commands'])} cmds{d}")
+    print(f"\n  Output: {app_dir}")
+    print(f"  Log:    {run_dir}")
+    print(f"{'=' * 60}\n")
+
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main():
+    p = argparse.ArgumentParser(
+        description="local-model-arena: Give a local LLM a spec, let it build and test.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+examples:
+  python run.py --model qwen2.5-coder:7b --challenge examples/word-freq.md
+  python run.py --model codestral:22b --challenge my-app-spec.md --max-turns 15
+  python run.py --model deepseek-coder-v2:16b --challenge spec.md --output ./build"""
+    )
+    p.add_argument("--model", required=True, help="Ollama model name (e.g. qwen2.5-coder:7b)")
+    p.add_argument("--challenge", required=True, help="Path to markdown challenge spec")
+    p.add_argument("--max-turns", type=int, default=10, help="Max feedback iterations (default: 10)")
+    p.add_argument("--output", help="Output directory for generated code (default: runs/<name>/output)")
+    p.add_argument("--runs-dir", help="Base directory for run logs (default: ./runs)")
+    args = p.parse_args()
+
+    summary = run(args.model, args.challenge, args.max_turns, args.output, args.runs_dir)
+
+    # Exit 0 if model declared done, 1 if it ran out of turns
+    sys.exit(0 if summary["done"] else 1)
+
+
+if __name__ == "__main__":
+    main()
