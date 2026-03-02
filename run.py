@@ -116,10 +116,18 @@ def extract_files(response: str, output_dir: Path) -> list[dict]:
     )
     fn_positions = [(m.start(), m.group(1)) for m in file_re.finditer(response)]
 
-    # Find all code blocks
+    # Find all code blocks (skip bash/shell blocks — those are run commands, not files)
     code_blocks = []
-    for m in re.finditer(r"```\w*\s*\n(.*?)```", response, re.DOTALL):
-        code_blocks.append((m.start(), m.group(1)))
+    for m in re.finditer(r"```(\w*)\s*\n(.*?)```", response, re.DOTALL):
+        lang = m.group(1).lower()
+        if lang in ("bash", "shell", "sh", "console", ""):
+            # Empty lang could be anything — only skip if it looks like a shell command
+            content = m.group(2).strip()
+            if lang in ("bash", "shell", "sh", "console"):
+                continue
+            if lang == "" and content.count("\n") == 0:
+                continue  # Single-line unlabeled block, probably a command
+        code_blocks.append((m.start(), m.group(2)))
 
     # Match each code block to the nearest preceding filename
     extracted = {}
@@ -200,16 +208,16 @@ def run_command(cmd: str, cwd: Path, timeout: int = 30) -> dict:
 
 
 def find_run_command(response: str) -> str | None:
-    """Look for a RUN: directive or a single-line bash block."""
+    """Look for a RUN: directive or the first runnable bash block."""
     m = re.search(r"^RUN:\s*(.+)$", response, re.MULTILINE)
     if m:
         return m.group(1).strip()
 
-    # Single-command bash blocks
+    # Grab the first bash block that has a runnable command
     for block in re.findall(r"```(?:bash|shell|sh)\s*\n(.+?)\n```", response, re.DOTALL):
         lines = [l.strip() for l in block.strip().split("\n")
                  if l.strip() and not l.strip().startswith("#")]
-        if len(lines) == 1:
+        if lines:
             return lines[0]
 
     return None
