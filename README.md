@@ -49,17 +49,121 @@ ollama pull qwen2.5-coder:7b
 python run.py --model qwen2.5-coder:7b --challenge examples/word-freq.md
 ```
 
-That's it. The model builds a word frequency CLI tool, tests it, and iterates until it works.
+That's it. The model builds a word frequency CLI tool, tests it, and iterates until it works (or runs out of turns).
 
-### Options
+## Single run
+
+`run.py` runs one model against one challenge.
 
 ```
---model         Ollama model name (required)
---challenge     Path to your markdown spec (required)
---max-turns     Max feedback iterations (default: 10)
---output        Where to put the generated code (default: runs/<name>/output/)
---runs-dir      Where to store run logs (default: ./runs/)
+python run.py --model <ollama-model> --challenge <spec.md> [options]
+
+Options:
+  --max-turns N    Max feedback iterations (default: 10)
+  --output DIR     Where to write generated code (default: runs/<name>/output/)
+  --runs-dir DIR   Where to store run logs (default: ./runs/)
 ```
+
+## Hackathon mode
+
+`hackathon.py` runs multiple models against multiple challenges — a full head-to-head comparison.
+
+### With a config file
+
+Create a `hackathon.json`:
+
+```json
+{
+  "models": [
+    {"name": "qwen2.5-coder:3b",  "label": "Qwen2.5 3B",  "type": "dense"},
+    {"name": "qwen2.5-coder:7b",  "label": "Qwen2.5 7B",  "type": "dense"},
+    {"name": "codestral:22b",      "label": "Codestral 22B", "type": "dense"}
+  ],
+  "challenges": [
+    {"file": "examples/word-freq.md",          "label": "Word Freq",    "max_turns": 8},
+    {"file": "examples/todo-api.md",           "label": "Todo API",     "max_turns": 12},
+    {"file": "examples/markdown-converter.md", "label": "MD Converter", "max_turns": 10}
+  ]
+}
+```
+
+```bash
+python hackathon.py --config hackathon.json
+```
+
+### With CLI args
+
+```bash
+python hackathon.py \
+  --models qwen2.5-coder:7b codestral:22b \
+  --challenges examples/word-freq.md examples/todo-api.md
+```
+
+### Filtering and dry run
+
+```bash
+# Only run specific models from a config
+python hackathon.py --config hackathon.json --only-models 7b codestral
+
+# Preview what would run without running it
+python hackathon.py --config hackathon.json --dry-run
+```
+
+## Compare results
+
+After a hackathon run, `compare.py` builds a leaderboard:
+
+```bash
+python compare.py                        # Latest hackathon results
+python compare.py --all                  # All individual runs
+python compare.py --challenge word-freq  # Filter by challenge
+```
+
+Output:
+
+```
+=========================================================================================
+  CHALLENGE: word-freq.md
+=========================================================================================
+   #  Model                          Done  Turns   Tokens     Time   Tok/s
+  --  ------------------------------ ---- -------  -------- -------- -------
+   1  Codestral 22B                   YES    3/8      4521    82.3s   54.93
+   2  Qwen2.5 7B                      YES    5/8      6230    45.1s  138.14
+   3  Qwen2.5 3B                       NO    8/8      2144    34.4s   62.42
+
+  2/3 completed
+```
+
+Ranked by: completed first, then fewest turns, then fewest tokens.
+
+## What gets logged
+
+Every run creates a timestamped directory:
+
+```
+runs/<model>_<challenge>_<timestamp>/
+  output/              # The generated code (the actual app)
+  summary.json         # Token counts, timing, turn-by-turn stats
+  conversation.json    # Full chat history
+  turn_1_response.md   # Raw model output per turn
+  turn_1_tokens.jsonl  # Token-level streaming log with timestamps
+  ...
+```
+
+`summary.json` tracks per-turn:
+- Token count and generation speed (tok/s)
+- Time to first token (TTFT)
+- Files extracted
+- Commands run and exit codes
+- Whether the model declared DONE
+
+Hackathon runs also save a master `hackathon_<timestamp>.json` with all results and the config used.
+
+## Example challenges
+
+- `examples/word-freq.md` — Word frequency CLI tool (small, good for quick tests)
+- `examples/todo-api.md` — REST API with Flask + SQLite (medium complexity)
+- `examples/markdown-converter.md` — Markdown to HTML converter, no dependencies (parser challenge)
 
 ## Write your own challenge
 
@@ -79,45 +183,11 @@ Build a Python script that does X.
 main.py
 ```
 
-The model gets this as its prompt. It writes the code, tests it, and iterates. That's the whole interface.
-
-Tips for good specs:
+Tips:
 - Be specific about file names and structure
 - Include example input/output so the model can self-test
 - Mention the language and any required libraries
 - Keep it to 2-3 files max — more files = more room for the model to get confused
-
-## What you get
-
-After a run, you'll find:
-
-```
-runs/<model>_<challenge>_<timestamp>/
-  output/              # The generated code (the actual app)
-  summary.json         # Token counts, timing, turn-by-turn stats
-  conversation.json    # Full chat history (system + user + assistant)
-  turn_1_response.md   # Raw model output per turn
-  turn_1_tokens.jsonl  # Token-level streaming log
-  ...
-```
-
-## Example challenges
-
-- `examples/word-freq.md` — Word frequency CLI tool (small, good for quick tests)
-- `examples/todo-api.md` — REST API with Flask + SQLite (medium complexity)
-- `examples/markdown-converter.md` — Markdown to HTML converter, no dependencies (parser challenge)
-
-## Comparing models
-
-Run the same challenge against different models and compare:
-
-```bash
-python run.py --model qwen2.5-coder:3b --challenge examples/word-freq.md
-python run.py --model qwen2.5-coder:7b --challenge examples/word-freq.md
-python run.py --model codestral:22b --challenge examples/word-freq.md
-```
-
-Each run gets its own timestamped directory under `runs/`. Check `summary.json` for token counts, timing, and whether the model declared done.
 
 ## How the code extraction works
 
