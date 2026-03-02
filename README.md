@@ -103,8 +103,9 @@ runs/<model>_<challenge>_<timestamp>/
 
 ## Example challenges
 
-- `examples/word-freq.md` — Word frequency CLI tool (small, good for testing)
-- `examples/makerqueue.md` — Full-stack 3D print queue manager (FastAPI + SQLite + HTML)
+- `examples/word-freq.md` — Word frequency CLI tool (small, good for quick tests)
+- `examples/todo-api.md` — REST API with Flask + SQLite (medium complexity)
+- `examples/markdown-converter.md` — Markdown to HTML converter, no dependencies (parser challenge)
 
 ## Comparing models
 
