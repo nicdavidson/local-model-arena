@@ -51,13 +51,34 @@ def ollama_chat(model: str, messages: list[dict], log_dir: Path, turn: int) -> d
     resp.raise_for_status()
 
     text = ""
+    thinking_text = ""
+    stats["thinking_tokens"] = 0
     log_path = log_dir / f"turn_{turn}_tokens.jsonl"
     with open(log_path, "w") as f:
         for line in resp.iter_lines():
             if not line:
                 continue
             chunk = json.loads(line)
-            token = chunk.get("message", {}).get("content", "")
+            msg = chunk.get("message", {})
+
+            # Handle thinking tokens (Qwen3.5, reasoning models)
+            thinking = msg.get("thinking", "")
+            if thinking:
+                now = time.time()
+                stats["thinking_tokens"] += 1
+                if stats["first_token"] is None:
+                    stats["first_token"] = now
+                    stats["ttft"] = round(now - stats["start"], 3)
+                f.write(json.dumps({"ts": now, "t": thinking, "thinking": True}) + "\n")
+                thinking_text += thinking
+                total = stats["tokens"] + stats["thinking_tokens"]
+                if total % 500 == 0:
+                    elapsed = now - stats["start"]
+                    tps = total / elapsed if elapsed else 0
+                    print(f"    ... {total} tokens ({tps:.1f} tok/s, thinking)")
+                continue
+
+            token = msg.get("content", "")
             if not token:
                 if chunk.get("done"):
                     stats["ollama"] = {
@@ -75,18 +96,23 @@ def ollama_chat(model: str, messages: list[dict], log_dir: Path, turn: int) -> d
             f.write(json.dumps({"ts": now, "t": token}) + "\n")
             text += token
 
+            total = stats["tokens"] + stats["thinking_tokens"]
             if stats["tokens"] % 500 == 0:
                 elapsed = now - stats["start"]
-                tps = stats["tokens"] / elapsed if elapsed else 0
-                print(f"    ... {stats['tokens']} tokens ({tps:.1f} tok/s)")
+                tps = total / elapsed if elapsed else 0
+                print(f"    ... {stats['tokens']} output tokens ({tps:.1f} tok/s)")
 
     end = time.time()
     stats["end"] = end
     stats["time_s"] = round(end - stats["start"], 2)
+    total_tokens = stats["tokens"] + stats["thinking_tokens"]
     if stats["time_s"] > 0:
-        stats["tok_s"] = round(stats["tokens"] / stats["time_s"], 2)
+        stats["tok_s"] = round(total_tokens / stats["time_s"], 2)
 
-    return {"text": text, "stats": stats}
+    if stats["thinking_tokens"] > 0:
+        print(f"    ({stats['thinking_tokens']} thinking + {stats['tokens']} output tokens)")
+
+    return {"text": text, "thinking": thinking_text, "stats": stats}
 
 
 # ---------------------------------------------------------------------------
@@ -305,9 +331,11 @@ def run(model: str, challenge_path: str, max_turns: int = 10,
         # Generate
         result = ollama_chat(model, messages, run_dir, turn_num)
         tok = result["stats"]["tokens"]
+        thinking_tok = result["stats"].get("thinking_tokens", 0)
         t = result["stats"]["time_s"]
         tps = result["stats"].get("tok_s", 0)
-        print(f"  {tok} tokens in {t}s ({tps} tok/s)")
+        tok_label = f"{tok}" if not thinking_tok else f"{tok}+{thinking_tok}t"
+        print(f"  {tok_label} tokens in {t}s ({tps} tok/s)")
 
         # Save response
         (run_dir / f"turn_{turn_num}_response.md").write_text(result["text"], encoding="utf-8")
@@ -319,7 +347,8 @@ def run(model: str, challenge_path: str, max_turns: int = 10,
         files = extract_files(result["text"], app_dir)
 
         turn_data = {
-            "turn": turn_num, "tokens": tok, "time_s": t, "tok_s": tps,
+            "turn": turn_num, "tokens": tok, "thinking_tokens": thinking_tok,
+            "time_s": t, "tok_s": tps,
             "files": len(files), "commands": [], "done": False,
         }
 
@@ -387,6 +416,7 @@ def run(model: str, challenge_path: str, max_turns: int = 10,
     # Summary
     elapsed = round(time.time() - run_start, 2)
     total_tok = sum(t["tokens"] for t in turns)
+    total_thinking = sum(t.get("thinking_tokens", 0) for t in turns)
 
     summary = {
         "model": model,
@@ -396,8 +426,9 @@ def run(model: str, challenge_path: str, max_turns: int = 10,
         "turns_used": len(turns),
         "done": done,
         "total_tokens": total_tok,
+        "total_thinking_tokens": total_thinking,
         "total_time_s": elapsed,
-        "avg_tok_s": round(total_tok / elapsed, 2) if elapsed else 0,
+        "avg_tok_s": round((total_tok + total_thinking) / elapsed, 2) if elapsed else 0,
         "turns": turns,
     }
 
@@ -411,11 +442,14 @@ def run(model: str, challenge_path: str, max_turns: int = 10,
     print(f"  Challenge:  {challenge.name}")
     print(f"  Done:       {'YES' if done else 'NO'}")
     print(f"  Turns:      {len(turns)}/{max_turns}")
-    print(f"  Tokens:     {total_tok}")
+    tok_str = f"{total_tok}" if not total_thinking else f"{total_tok} + {total_thinking} thinking"
+    print(f"  Tokens:     {tok_str}")
     print(f"  Time:       {elapsed}s")
     for t in turns:
         d = " [DONE]" if t.get("done") else ""
-        print(f"    Turn {t['turn']}: {t['tokens']} tok, {t['time_s']}s, "
+        tt = t.get("thinking_tokens", 0)
+        tl = f"{t['tokens']}" if not tt else f"{t['tokens']}+{tt}t"
+        print(f"    Turn {t['turn']}: {tl} tok, {t['time_s']}s, "
               f"{t['files']} files, {len(t['commands'])} cmds{d}")
     print(f"\n  Output: {app_dir}")
     print(f"  Log:    {run_dir}")
