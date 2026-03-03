@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -207,10 +208,14 @@ def extract_files(response: str, output_dir: Path) -> list[dict]:
 # Command execution — dumb executor
 # ---------------------------------------------------------------------------
 
-def run_command(cmd: str, cwd: Path, timeout: int = 30) -> dict:
+def run_command(cmd: str, cwd: Path, timeout: int = 60) -> dict:
     """Run a shell command and return raw results. No interpretation."""
     # Normalize python -> python3 (many systems lack bare 'python')
     cmd = re.sub(r"\bpython\b(?!3)", "python3", cmd)
+
+    # Fix pip on externally-managed environments (Ubuntu 23.04+, etc.)
+    if re.match(r"^\s*pip3?\s+install\b", cmd) and "--break-system-packages" not in cmd:
+        cmd = cmd.rstrip() + " --break-system-packages"
 
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -251,7 +256,22 @@ def find_run_command(response: str) -> str | None:
 
 def is_done(response: str) -> bool:
     """Check if the model declared DONE."""
-    return bool(re.search(r"^DONE\b", response, re.MULTILINE))
+    # Strict: DONE on its own line
+    if re.search(r"^DONE\b", response, re.MULTILINE):
+        return True
+    # Relaxed: common variations models use
+    lower = response.lower()
+    done_phrases = [
+        "the implementation is complete",
+        "the code is complete",
+        "all tests pass",
+        "everything works as expected",
+        "all requirements are met",
+        "implementation complete",
+    ]
+    # Only trigger if it's near the end of the response (last 500 chars)
+    tail = lower[-500:]
+    return any(phrase in tail for phrase in done_phrases)
 
 
 # ---------------------------------------------------------------------------
@@ -277,8 +297,14 @@ new RUN: command. Output the COMPLETE file again — no partial snippets.
 You may run multiple test commands across turns. You decide what to test \
 and when you're satisfied. Do not assume anything works — test it.
 
-IMPORTANT: Always output COMPLETE files. Never abbreviate with '...' or \
-'# rest of code'. Every file must be copy-paste ready.\
+IMPORTANT RULES:
+- Always output COMPLETE files. Never abbreviate with '...' or \
+'# rest of code'. Every file must be copy-paste ready.
+- Commands have a 60 second timeout. If you need to start a server, \
+start it in the background and test it in one command, e.g.:
+  RUN: python app.py & sleep 2 && curl -s http://localhost:8000/api/health && kill %1
+- You can install packages with pip if needed. e.g.: RUN: pip install flask
+- When your code works and all tests pass, you MUST write DONE on its own line.\
 """
 
 
@@ -324,6 +350,7 @@ def run(model: str, challenge_path: str, max_turns: int = 10,
     run_start = time.time()
     turns = []
     done = False
+    last_cmd_hash = None  # For loop detection
 
     for turn_num in range(1, max_turns + 1):
         print(f"\n--- Turn {turn_num}/{max_turns} ---")
@@ -386,6 +413,13 @@ def run(model: str, challenge_path: str, max_turns: int = 10,
             "cmd": cmd, "exit_code": result_cmd["exit_code"],
         })
 
+        # Loop detection — if same command produces same output, nudge the model
+        cmd_hash = hashlib.md5(
+            f"{cmd}:{result_cmd['exit_code']}:{result_cmd['stdout'][:500]}".encode()
+        ).hexdigest()
+        is_loop = (cmd_hash == last_cmd_hash)
+        last_cmd_hash = cmd_hash
+
         # Build raw feedback
         parts = [f"Command: {cmd}", f"Exit code: {result_cmd['exit_code']}"]
         if result_cmd["stdout"]:
@@ -398,11 +432,21 @@ def run(model: str, challenge_path: str, max_turns: int = 10,
             parts.append("STDERR: (empty)")
 
         feedback = "\n\n".join(parts)
-        feedback += (
-            "\n\nReview the output. If everything looks correct, write DONE. "
-            "If something needs fixing, output the corrected complete file(s) "
-            "and a new RUN: command."
-        )
+        if is_loop:
+            print("  ** Loop detected — same command, same output **")
+            feedback += (
+                "\n\nWARNING: You ran the same command and got the same result as last time. "
+                "You are stuck in a loop. Try a DIFFERENT approach:\n"
+                "- If exit code is 0 and output looks correct, write DONE\n"
+                "- If something is wrong, change the code AND try a different test command\n"
+                "- Do NOT repeat the same command expecting different results"
+            )
+        else:
+            feedback += (
+                "\n\nReview the output. If everything looks correct, write DONE. "
+                "If something needs fixing, output the corrected complete file(s) "
+                "and a new RUN: command."
+            )
 
         print(f"  Exit code: {result_cmd['exit_code']}")
         if result_cmd["stdout"]:
